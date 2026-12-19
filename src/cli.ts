@@ -15,6 +15,7 @@ import { resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import type { Writable } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
+import { loadConfig, type LoadedConfig } from './config.ts'
 import { CsvParser, formatRow } from './csv.ts'
 import type { CsvRow } from './csv.ts'
 import {
@@ -65,6 +66,7 @@ Output:
   --out <file>             write output to a file instead of stdout
 
 Other:
+  --config <file>          read defaults from a JSON config file
   -h, --help               show this help
   -v, --version            show the version
 
@@ -77,6 +79,13 @@ Validation notes:
   Empty cells pass int/number/date/email and fail required. Combine checks on
   one column: --validate "email:email,email:required".
   date accepts ISO 8601: YYYY-MM-DD, optionally with a time.
+
+Config:
+  Defaults can come from a JSON file: ~/.csvcleanrc.json, ./.csvcleanrc.json,
+  $CSVCLEAN_CONFIG or --config <file> (the most specific one that exists wins).
+  Keys are the long option names without dashes, e.g.
+  {"trim": true, "validate": ["email:email"], "delimiter": ";"}.
+  Flags on the command line always override the config file.
 
 Examples:
   csvclean users.csv --trim --normalize-headers --dedupe --report
@@ -102,6 +111,7 @@ interface Options {
   strict: boolean
   delimiter: string
   out?: string
+  config?: string
   help: boolean
   version: boolean
 }
@@ -114,6 +124,7 @@ const VALUE_FLAGS = new Set([
   '--rename',
   '--delimiter',
   '--out',
+  '--config',
 ])
 
 function defaultOptions(): Options {
@@ -147,8 +158,9 @@ function parseDelimiter(value: string): string {
   return decoded
 }
 
-function parseArgs(argv: readonly string[]): Options {
+function parseArgs(argv: readonly string[]): { options: Options; seen: Set<string> } {
   const options = defaultOptions()
+  const seen = new Set<string>()
   const positionals: string[] = []
   let flagsDone = false
   let index = 0
@@ -166,6 +178,7 @@ function parseArgs(argv: readonly string[]): Options {
     const equals = arg.indexOf('=')
     const flag = equals === -1 ? arg : arg.slice(0, equals)
     const inlineValue = equals === -1 ? undefined : arg.slice(equals + 1)
+    if (flag.startsWith('--')) seen.add(flag.slice(2))
     if (inlineValue !== undefined && !VALUE_FLAGS.has(flag)) {
       throw new UsageError(`option ${flag} does not take a value`)
     }
@@ -236,6 +249,9 @@ function parseArgs(argv: readonly string[]): Options {
       case '--out':
         options.out = takeValue()
         break
+      case '--config':
+        options.config = takeValue()
+        break
       default:
         throw new UsageError(`unknown option "${flag}"`)
     }
@@ -244,7 +260,49 @@ function parseArgs(argv: readonly string[]): Options {
     throw new UsageError(`expected at most one input file, got: ${positionals.join(' ')}`)
   }
   if (positionals.length === 1) options.input = positionals[0]
-  return options
+  return { options, seen }
+}
+
+/**
+ * Applies config-file values as defaults: a flag given on the command line
+ * always wins, and a repeatable option from the CLI replaces the file's list.
+ */
+function applyConfig(options: Options, seen: Set<string>, config: LoadedConfig): void {
+  const value = (key: string): boolean | string | string[] | undefined =>
+    seen.has(key) ? undefined : config.values.get(key)
+
+  if (value('trim') === true) options.trim = true
+  if (value('dedupe') === true) options.dedupe = true
+  if (value('drop-empty') === true) options.dropEmpty = true
+  if (value('pad') === true) options.pad = true
+  if (value('no-header') === true) options.noHeader = true
+  if (value('normalize-headers') === true) options.normalizeHeaders = true
+  if (value('json') === true) options.json = true
+  if (value('report') === true) options.report = true
+  if (value('strict') === true) options.strict = true
+
+  const key = value('key')
+  if (key !== undefined) options.key = [...(key as string[])]
+  const validate = value('validate')
+  if (validate !== undefined) options.validate = [...(validate as string[])]
+  const keep = value('keep-cols')
+  if (keep !== undefined) options.keepCols = [...(keep as string[])]
+  const drop = value('drop-cols')
+  if (drop !== undefined) options.dropCols = [...(drop as string[])]
+  const rename = value('rename')
+  if (rename !== undefined) options.rename = [...(rename as string[])]
+
+  const delimiter = value('delimiter')
+  if (delimiter !== undefined) {
+    try {
+      options.delimiter = parseDelimiter(delimiter as string)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      throw new UsageError(`${config.path}: ${message}`)
+    }
+  }
+  const out = value('out')
+  if (out !== undefined) options.out = out as string
 }
 
 function parseRenames(values: readonly string[]): Array<[string, string]> {
@@ -281,6 +339,10 @@ export interface RunIO {
   stdin?: string | AsyncIterable<string | Buffer>
   stdout?: Writable
   stderr?: Writable
+  /** Environment used to find config files (defaults to process.env). */
+  env?: NodeJS.ProcessEnv
+  /** Working directory used to find a project config (defaults to process.cwd()). */
+  cwd?: string
 }
 
 /**
@@ -499,8 +561,9 @@ export async function runCli(argv: readonly string[], io: RunIO = {}): Promise<n
   const stdout = io.stdout ?? process.stdout
   const stderr = io.stderr ?? process.stderr
   let options: Options
+  let seen: Set<string>
   try {
-    options = parseArgs(argv)
+    ;({ options, seen } = parseArgs(argv))
   } catch (error) {
     if (error instanceof UsageError) {
       stderr.write(`csvclean: ${error.message}\nTry 'csvclean --help' for usage.\n`)
@@ -517,6 +580,8 @@ export async function runCli(argv: readonly string[], io: RunIO = {}): Promise<n
     return 0
   }
   try {
+    const config = loadConfig(options.config, io.env ?? process.env, io.cwd ?? process.cwd())
+    if (config !== undefined) applyConfig(options, seen, config)
     return await clean(options, io, stdout, stderr)
   } catch (error) {
     if (error instanceof UsageError) {

@@ -60,6 +60,29 @@ Output:
   --out <file>             write output to a file instead of stdout
 ```
 
+## Config file
+
+Defaults can live in a JSON config file instead of being retyped on every run. Keys are the long option names without the leading dashes:
+
+```json
+{
+  "trim": true,
+  "dedupe": true,
+  "validate": ["email:email", "age:int"],
+  "delimiter": ";"
+}
+```
+
+Lookup order, lowest to highest precedence:
+
+1. `~/.csvcleanrc.json` (`%USERPROFILE%` on Windows when `HOME` is unset)
+2. `./.csvcleanrc.json` in the working directory
+3. `$CSVCLEAN_CONFIG`
+4. `--config <file>`
+
+Only the highest-priority file that exists is read. Command-line flags always override the file; for repeatable options (`--key`, `--validate`, `--keep-cols`, `--drop-cols`, `--rename`) a flag on the command line replaces the file's whole list. An explicitly named file (`--config` or `$CSVCLEAN_CONFIG`) that does not exist is an error; the rc files are optional.
+
+
 ## Examples
 
 Trim whitespace, normalize `Name,E-mail,Age,City` into `name,e_mail,age,city`, and drop the duplicate row:
