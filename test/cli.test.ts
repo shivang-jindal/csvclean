@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -190,4 +190,49 @@ test('boots when run as a real command', () => {
   const result = spawnSync(process.execPath, [cli, '--help'], { encoding: 'utf8' })
   assert.equal(result.status, 0)
   assert.match(result.stdout, /Usage:/)
+})
+
+test('decodes UTF-8 split across input chunks', async () => {
+  const bytes = Buffer.from('name\nhéllo\n', 'utf8')
+  // Cut inside the two-byte é so the first chunk ends with a partial character.
+  const chunks = [bytes.subarray(0, 7), bytes.subarray(7)]
+  const out = collector()
+  const err = collector()
+  const code = await runCli([], {
+    stdin: (async function* () {
+      yield chunks[0] as Buffer
+      yield chunks[1] as Buffer
+    })(),
+    stdout: out.stream,
+    stderr: err.stream,
+  })
+  assert.equal(code, 0)
+  assert.equal(out.text(), 'name\nhéllo\n')
+})
+
+test('refuses to write output over the input file', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'csvclean-'))
+  try {
+    const file = join(dir, 'data.csv')
+    writeFileSync(file, 'a,b\n1,2\n')
+    const result = await run([file, '--out', file])
+    assert.equal(result.code, 1)
+    assert.match(result.stderr, /same file/)
+    assert.equal(readFileSync(file, 'utf8'), 'a,b\n1,2\n')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('--json keeps a column named __proto__', async () => {
+  const result = await run(['--json'], '__proto__,b\nx,y\n')
+  assert.equal(result.code, 0)
+  assert.match(result.stdout, /"__proto__":"x"/)
+  assert.match(result.stdout, /"b":"y"/)
+})
+
+test('a value option does not take the next option as its value', async () => {
+  const result = await run(['--out', '--report'], 'a\n1\n')
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, /--out requires a value/)
 })

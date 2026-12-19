@@ -11,8 +11,10 @@
 
 import { once } from 'node:events'
 import { createReadStream, createWriteStream, openSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import type { Writable } from 'node:stream'
+import { StringDecoder } from 'node:string_decoder'
 import { CsvParser, formatRow } from './csv.ts'
 import type { CsvRow } from './csv.ts'
 import {
@@ -162,8 +164,13 @@ function parseArgs(argv: readonly string[]): Options {
     }
     const takeValue = (): string => {
       if (inlineValue !== undefined) return inlineValue
-      if (index >= argv.length) throw new UsageError(`option ${flag} requires a value`)
-      return argv[index++] as string
+      const next = argv[index]
+      // "--out --report" is a forgotten value, not a file named "--report".
+      if (next === undefined || next === '' || next.startsWith('--')) {
+        throw new UsageError(`option ${flag} requires a value`)
+      }
+      index++
+      return next
     }
     switch (flag) {
       case '-h':
@@ -341,6 +348,12 @@ function formatReport(report: Report, failed: boolean): string {
 }
 
 async function clean(options: Options, io: RunIO, stdout: Writable, stderr: Writable): Promise<number> {
+  if (options.input !== undefined && options.input !== '-' && options.out !== undefined) {
+    const inputPath = resolve(options.input)
+    const outPath = resolve(options.out)
+    const same = process.platform === 'win32' ? inputPath.toLowerCase() === outPath.toLowerCase() : inputPath === outPath
+    if (same) throw new UsageError('input and output are the same file; choose a different --out')
+  }
   const input = options.input && options.input !== '-' ? createReadStream(options.input) : (io.stdin ?? process.stdin)
   const source: AsyncIterable<string | Buffer> = typeof input === 'string' ? Readable.from([input]) : input
   const parser = new CsvParser({ delimiter: options.delimiter })
@@ -363,7 +376,8 @@ async function clean(options: Options, io: RunIO, stdout: Writable, stderr: Writ
   let jsonFirst = true
 
   const writeJsonRow = async (fields: readonly string[]): Promise<void> => {
-    const record: Record<string, string> = {}
+    // A null prototype keeps a column literally named "__proto__" a normal key.
+    const record: Record<string, string> = Object.create(null)
     headerOut.forEach((name, column) => {
       record[name] = fields[column] ?? ''
     })
@@ -424,10 +438,18 @@ async function clean(options: Options, io: RunIO, stdout: Writable, stderr: Writ
     else await output.write(formatRow(fields, options.delimiter))
   }
 
+  // Decode bytes across chunk boundaries: a multi-byte UTF-8 character can be
+  // split between two chunks, and chunk.toString() would mangle it.
+  const decoder = new StringDecoder('utf8')
   for await (const chunk of source) {
-    for (const row of parser.write(typeof chunk === 'string' ? chunk : chunk.toString('utf8'))) {
+    const text = typeof chunk === 'string' ? chunk : decoder.write(chunk)
+    for (const row of parser.write(text)) {
       await handle(row)
     }
+  }
+  const tail = decoder.end()
+  if (tail.length > 0) {
+    for (const row of parser.write(tail)) await handle(row)
   }
   for (const row of parser.end()) await handle(row)
 
