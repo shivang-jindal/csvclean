@@ -33,10 +33,12 @@ csvclean [input.csv] [options]
 cat input.csv | csvclean --trim --dedupe
 ```
 
-The first record is treated as the header. Input is UTF-8 (a BOM is fine); output uses `\n` line endings and goes to stdout unless `--out` is given.
+The first record is treated as the header (unless `--no-header`). Input is UTF-8 (a BOM is fine); output uses `\n` line endings and goes to stdout unless `--out` is given.
 
 ```
 Header operations (applied in this order):
+  --no-header              no header record: name the columns column_1, column_2, ...
+                           and treat the first record as data
   --normalize-headers      lowercase, snake_case and deduplicate header names
   --rename old=new         rename a column (repeatable; "a=b,c=d" is allowed)
   --keep-cols a,b          keep only these columns, in this order
@@ -45,6 +47,7 @@ Header operations (applied in this order):
 Row operations (applied in this order):
   --trim                   trim surrounding whitespace from every field
   --drop-empty             drop rows where every field is empty
+  --pad                    fill missing trailing fields with empty values
   --validate col:type,...  validate columns; types: int, number, date, email, required
   --dedupe                 drop duplicate rows (the first occurrence wins)
   --key a,b                with --dedupe: only compare these columns
@@ -116,6 +119,18 @@ Deduplicate on a subset of columns:
 $ csvclean events.csv --dedupe --key user_id,event --report
 ```
 
+Read a headerless file and name the columns yourself:
+
+```sh
+$ csvclean metrics.csv --no-header --rename column_1=timestamp,column_2=value --json
+```
+
+Repair rows with missing trailing fields instead of dropping them:
+
+```sh
+$ csvclean export.csv --pad --report
+```
+
 ## Validation types
 
 | Type       | Accepts                                                        |
@@ -132,7 +147,7 @@ Empty cells pass `int`, `number`, `date` and `email` (there is nothing to check)
 csvclean users.csv --validate "email:email,email:required,age:int"
 ```
 
-A row is also invalid when its field count does not match the header. Invalid rows are skipped by default and listed in `--report` with the row number, the physical line and every reason. With `--strict` nothing is written and the exit code is 2.
+A row is also invalid when its field count does not match the header. Invalid rows are skipped by default and listed in `--report` with the row number, the physical line and every reason. With `--strict` nothing is written and the exit code is 2. With `--pad`, short rows are filled with empty fields first (and counted in the report) instead of being skipped.
 
 ## Report
 
@@ -162,8 +177,8 @@ invalid rows (skipped):
 
 ## Limits
 
-- The first record is always the header; there is no headerless mode.
-- Ragged rows (field count mismatch) are reported as invalid, not repaired.
+- Ragged rows (field count mismatch) are reported as invalid, not repaired -
+  except short rows with `--pad`, which are filled with empty fields.
 - One delimiter character, shared by input and output. No multi-character delimiters.
 - Input is assumed UTF-8. Other encodings are not detected or converted.
 - Output always uses `\n` line endings.

@@ -42,6 +42,8 @@ Reads a CSV file or stdin ("-"). The first record is the header. Output goes
 to stdout, or to --out.
 
 Header operations (applied in this order):
+  --no-header              no header record: name the columns column_1, column_2, ...
+                           and treat the first record as data
   --normalize-headers      lowercase, snake_case and deduplicate header names
   --rename old=new         rename a column (repeatable; "a=b,c=d" is allowed)
   --keep-cols a,b          keep only these columns, in this order
@@ -50,6 +52,7 @@ Header operations (applied in this order):
 Row operations (applied in this order):
   --trim                   trim surrounding whitespace from every field
   --drop-empty             drop rows where every field is empty
+  --pad                    fill missing trailing fields with empty values
   --validate col:type,...  validate columns; types: int, number, date, email, required
   --dedupe                 drop duplicate rows (the first occurrence wins)
   --key a,b                with --dedupe: only compare these columns
@@ -87,6 +90,8 @@ interface Options {
   dedupe: boolean
   key: string[]
   dropEmpty: boolean
+  pad: boolean
+  noHeader: boolean
   normalizeHeaders: boolean
   validate: string[]
   keepCols: string[]
@@ -117,6 +122,8 @@ function defaultOptions(): Options {
     dedupe: false,
     key: [],
     dropEmpty: false,
+    pad: false,
+    noHeader: false,
     normalizeHeaders: false,
     validate: [],
     keepCols: [],
@@ -190,6 +197,12 @@ function parseArgs(argv: readonly string[]): Options {
       case '--drop-empty':
         options.dropEmpty = true
         break
+      case '--pad':
+        options.pad = true
+        break
+      case '--no-header':
+        options.noHeader = true
+        break
       case '--normalize-headers':
         options.normalizeHeaders = true
         break
@@ -259,6 +272,7 @@ interface Report {
   rowsOut: number
   duplicates: number
   emptyRows: number
+  padded: number
   invalid: InvalidRow[]
 }
 
@@ -336,8 +350,9 @@ function formatReport(report: Report, failed: boolean): string {
     `  rows out       ${report.rowsOut}`,
     `  duplicates     ${report.duplicates}`,
     `  empty rows     ${report.emptyRows}`,
-    `  invalid rows   ${report.invalid.length}`,
   ]
+  if (report.padded > 0) lines.push(`  padded rows    ${report.padded}`)
+  lines.push(`  invalid rows   ${report.invalid.length}`)
   if (report.invalid.length > 0) {
     lines.push('', failed ? 'invalid rows (--strict, no output written):' : 'invalid rows (skipped):')
     for (const item of report.invalid) {
@@ -358,7 +373,7 @@ async function clean(options: Options, io: RunIO, stdout: Writable, stderr: Writ
   const source: AsyncIterable<string | Buffer> = typeof input === 'string' ? Readable.from([input]) : input
   const parser = new CsvParser({ delimiter: options.delimiter })
   const output = new Output(options.out, stdout, options.strict)
-  const report: Report = { rowsIn: 0, rowsOut: 0, duplicates: 0, emptyRows: 0, invalid: [] }
+  const report: Report = { rowsIn: 0, rowsOut: 0, duplicates: 0, emptyRows: 0, padded: 0, invalid: [] }
 
   const renames = parseRenames(options.rename)
   const keep = splitList(options.keepCols)
@@ -385,22 +400,29 @@ async function clean(options: Options, io: RunIO, stdout: Writable, stderr: Writ
     jsonFirst = false
   }
 
+  const initHeader = async (first: readonly string[]): Promise<string[]> => {
+    // Without a header record the columns get stable synthetic names, so
+    // header operations, validation, --key and --json still work.
+    const names = options.noHeader ? first.map((_, index) => `column_${index + 1}`) : [...first]
+    const selection = applyHeaderOps(names, {
+      normalize: options.normalizeHeaders,
+      rename: renames,
+      keep,
+      drop,
+    })
+    headerOut = selection.header
+    indices = selection.indices
+    checks = resolveChecks(headerOut, parseValidationSpecs(options.validate))
+    if (keyNames.length > 0) keyIndices = columnIndices(headerOut, keyNames, '--key')
+    if (options.dedupe) seen = new Set()
+    if (!options.json && !options.noHeader) await output.write(formatRow(headerOut, options.delimiter))
+    return names
+  }
+
   const handle = async (row: CsvRow): Promise<void> => {
     if (header === null) {
-      header = row.fields
-      const selection = applyHeaderOps(header, {
-        normalize: options.normalizeHeaders,
-        rename: renames,
-        keep,
-        drop,
-      })
-      headerOut = selection.header
-      indices = selection.indices
-      checks = resolveChecks(headerOut, parseValidationSpecs(options.validate))
-      if (keyNames.length > 0) keyIndices = columnIndices(headerOut, keyNames, '--key')
-      if (options.dedupe) seen = new Set()
-      if (!options.json) await output.write(formatRow(headerOut, options.delimiter))
-      return
+      header = await initHeader(row.fields)
+      if (!options.noHeader) return
     }
 
     dataRow++
@@ -412,12 +434,17 @@ async function clean(options: Options, io: RunIO, stdout: Writable, stderr: Writ
       return
     }
     if (fields.length !== header.length) {
-      report.invalid.push({
-        row: dataRow,
-        line: row.line,
-        reasons: [`expected ${header.length} fields, got ${fields.length}`],
-      })
-      return
+      if (options.pad && fields.length < header.length) {
+        fields = [...fields, ...Array.from({ length: header.length - fields.length }, () => '')]
+        report.padded++
+      } else {
+        report.invalid.push({
+          row: dataRow,
+          line: row.line,
+          reasons: [`expected ${header.length} fields, got ${fields.length}`],
+        })
+        return
+      }
     }
     if (indices !== null) fields = projectFields(fields, indices)
     const problems = validateFields(fields, checks)

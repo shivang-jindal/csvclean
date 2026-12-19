@@ -236,3 +236,32 @@ test('a value option does not take the next option as its value', async () => {
   assert.equal(result.code, 1)
   assert.match(result.stderr, /--out requires a value/)
 })
+
+test('--pad fills missing trailing fields and reports them', async () => {
+  const result = await run(['--pad', '--report'], 'a,b,c\n1,2\n3,4,5,6\n')
+  assert.equal(result.code, 0)
+  assert.equal(result.stdout, 'a,b,c\n1,2,\n')
+  assert.match(result.stderr, /padded rows\s+1/)
+  assert.match(result.stderr, /row 2 \(line 3\): expected 3 fields, got 4/)
+})
+
+test('--no-header treats the first record as data', async () => {
+  const result = await run(['--no-header'], '1,2\n3,4\n')
+  assert.equal(result.code, 0)
+  assert.equal(result.stdout, '1,2\n3,4\n')
+})
+
+test('--no-header exposes column_1.. names to the other options', async () => {
+  const result = await run(
+    ['--no-header', '--json', '--keep-cols', 'column_2,column_1', '--validate', 'column_2:int'],
+    '1,2\n3,x\n',
+  )
+  assert.equal(result.code, 0)
+  assert.deepEqual(JSON.parse(result.stdout), [{ column_2: '2', column_1: '1' }])
+})
+
+test('--no-header with empty input writes nothing', async () => {
+  const result = await run(['--no-header'], '')
+  assert.equal(result.code, 0)
+  assert.equal(result.stdout, '')
+})
