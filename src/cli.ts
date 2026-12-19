@@ -1,0 +1,490 @@
+#!/usr/bin/env node
+/**
+ * csvclean - clean and reshape CSV files.
+ *
+ * Reads CSV from a file or stdin, applies the requested operations, and writes
+ * cleaned CSV (or JSON) to stdout or --out. The parser is fed chunk by chunk,
+ * so large files stream through with constant memory except for the dedupe
+ * key set (and the buffered output in --strict mode, which must not write a
+ * partial result before knowing every row is valid).
+ */
+
+import { once } from 'node:events'
+import { createReadStream, createWriteStream, openSync, readFileSync } from 'node:fs'
+import { Readable } from 'node:stream'
+import type { Writable } from 'node:stream'
+import { CsvParser, formatRow } from './csv.ts'
+import type { CsvRow } from './csv.ts'
+import {
+  UsageError,
+  applyHeaderOps,
+  columnIndices,
+  dedupeKey,
+  isEmptyRow,
+  projectFields,
+  splitList,
+  trimFields,
+} from './ops.ts'
+import { parseValidationSpecs, resolveChecks, validateFields } from './validate.ts'
+import type { ResolvedCheck } from './validate.ts'
+
+const VERSION: string = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
+
+const HELP = `csvclean ${VERSION} - clean and reshape CSV files
+
+Usage:
+  csvclean [input.csv] [options]
+  cat input.csv | csvclean --trim --dedupe
+
+Reads a CSV file or stdin ("-"). The first record is the header. Output goes
+to stdout, or to --out.
+
+Header operations (applied in this order):
+  --normalize-headers      lowercase, snake_case and deduplicate header names
+  --rename old=new         rename a column (repeatable; "a=b,c=d" is allowed)
+  --keep-cols a,b          keep only these columns, in this order
+  --drop-cols a,b          remove these columns
+
+Row operations (applied in this order):
+  --trim                   trim surrounding whitespace from every field
+  --drop-empty             drop rows where every field is empty
+  --validate col:type,...  validate columns; types: int, number, date, email, required
+  --dedupe                 drop duplicate rows (the first occurrence wins)
+  --key a,b                with --dedupe: only compare these columns
+
+Output:
+  --json                   output rows as a JSON array of objects
+  --report                 print a summary to stderr (rows in/out, duplicates, invalid rows)
+  --strict                 if any row is invalid, write nothing and exit 2
+  --delimiter <char>       input and output delimiter (default ","; "\\t" for tab)
+  --out <file>             write output to a file instead of stdout
+
+Other:
+  -h, --help               show this help
+  -v, --version            show the version
+
+Exit codes:
+  0  success
+  1  usage or I/O error
+  2  invalid rows found with --strict
+
+Validation notes:
+  Empty cells pass int/number/date/email and fail required. Combine checks on
+  one column: --validate "email:email,email:required".
+  date accepts ISO 8601: YYYY-MM-DD, optionally with a time.
+
+Examples:
+  csvclean users.csv --trim --normalize-headers --dedupe --report
+  csvclean orders.csv --validate email:email,age:int,id:required --strict
+  csvclean data.csv --keep-cols name,email --rename name=full_name --json
+  csvclean huge.csv --trim --drop-empty --out cleaned.csv`
+
+interface Options {
+  input?: string
+  trim: boolean
+  dedupe: boolean
+  key: string[]
+  dropEmpty: boolean
+  normalizeHeaders: boolean
+  validate: string[]
+  keepCols: string[]
+  dropCols: string[]
+  rename: string[]
+  json: boolean
+  report: boolean
+  strict: boolean
+  delimiter: string
+  out?: string
+  help: boolean
+  version: boolean
+}
+
+const VALUE_FLAGS = new Set([
+  '--key',
+  '--validate',
+  '--keep-cols',
+  '--drop-cols',
+  '--rename',
+  '--delimiter',
+  '--out',
+])
+
+function defaultOptions(): Options {
+  return {
+    trim: false,
+    dedupe: false,
+    key: [],
+    dropEmpty: false,
+    normalizeHeaders: false,
+    validate: [],
+    keepCols: [],
+    dropCols: [],
+    rename: [],
+    json: false,
+    report: false,
+    strict: false,
+    delimiter: ',',
+    help: false,
+    version: false,
+  }
+}
+
+function parseDelimiter(value: string): string {
+  const decoded = value === '\\t' ? '\t' : value
+  if (decoded.length !== 1) throw new UsageError(`--delimiter must be a single character, got "${value}"`)
+  if (decoded === '"' || decoded === '\n' || decoded === '\r') {
+    throw new UsageError('--delimiter cannot be a quote or a line break')
+  }
+  return decoded
+}
+
+function parseArgs(argv: readonly string[]): Options {
+  const options = defaultOptions()
+  const positionals: string[] = []
+  let flagsDone = false
+  let index = 0
+  while (index < argv.length) {
+    const arg = argv[index] as string
+    index++
+    if (flagsDone || arg === '-' || !arg.startsWith('-')) {
+      positionals.push(arg)
+      continue
+    }
+    if (arg === '--') {
+      flagsDone = true
+      continue
+    }
+    const equals = arg.indexOf('=')
+    const flag = equals === -1 ? arg : arg.slice(0, equals)
+    const inlineValue = equals === -1 ? undefined : arg.slice(equals + 1)
+    if (inlineValue !== undefined && !VALUE_FLAGS.has(flag)) {
+      throw new UsageError(`option ${flag} does not take a value`)
+    }
+    const takeValue = (): string => {
+      if (inlineValue !== undefined) return inlineValue
+      if (index >= argv.length) throw new UsageError(`option ${flag} requires a value`)
+      return argv[index++] as string
+    }
+    switch (flag) {
+      case '-h':
+      case '--help':
+        options.help = true
+        break
+      case '-v':
+      case '--version':
+        options.version = true
+        break
+      case '--trim':
+        options.trim = true
+        break
+      case '--dedupe':
+        options.dedupe = true
+        break
+      case '--drop-empty':
+        options.dropEmpty = true
+        break
+      case '--normalize-headers':
+        options.normalizeHeaders = true
+        break
+      case '--json':
+        options.json = true
+        break
+      case '--report':
+        options.report = true
+        break
+      case '--strict':
+        options.strict = true
+        break
+      case '--key':
+        options.key.push(takeValue())
+        break
+      case '--validate':
+        options.validate.push(takeValue())
+        break
+      case '--keep-cols':
+        options.keepCols.push(takeValue())
+        break
+      case '--drop-cols':
+        options.dropCols.push(takeValue())
+        break
+      case '--rename':
+        options.rename.push(takeValue())
+        break
+      case '--delimiter':
+        options.delimiter = parseDelimiter(takeValue())
+        break
+      case '--out':
+        options.out = takeValue()
+        break
+      default:
+        throw new UsageError(`unknown option "${flag}"`)
+    }
+  }
+  if (positionals.length > 1) {
+    throw new UsageError(`expected at most one input file, got: ${positionals.join(' ')}`)
+  }
+  if (positionals.length === 1) options.input = positionals[0]
+  return options
+}
+
+function parseRenames(values: readonly string[]): Array<[string, string]> {
+  const pairs: Array<[string, string]> = []
+  for (const value of values) {
+    for (const part of value.split(',')) {
+      const entry = part.trim()
+      if (entry === '') continue
+      const equals = entry.indexOf('=')
+      if (equals <= 0) throw new UsageError(`--rename: expected "old=new", got "${entry}"`)
+      pairs.push([entry.slice(0, equals), entry.slice(equals + 1)])
+    }
+  }
+  return pairs
+}
+
+interface InvalidRow {
+  row: number
+  line: number
+  reasons: string[]
+}
+
+interface Report {
+  rowsIn: number
+  rowsOut: number
+  duplicates: number
+  emptyRows: number
+  invalid: InvalidRow[]
+}
+
+export interface RunIO {
+  /** Text, or a readable stream of string/Buffer chunks. Defaults to process.stdin. */
+  stdin?: string | AsyncIterable<string | Buffer>
+  stdout?: Writable
+  stderr?: Writable
+}
+
+/**
+ * Write chunks to a destination, buffering everything first in strict mode so
+ * that a failed run leaves no partial output behind.
+ */
+class Output {
+  private readonly outPath: string | undefined
+  private readonly fallback: Writable
+  private readonly chunks: string[] | null
+  private stream: Writable | null = null
+  private ownsStream = false
+
+  constructor(outPath: string | undefined, fallback: Writable, bufferAll: boolean) {
+    this.outPath = outPath
+    this.fallback = fallback
+    this.chunks = bufferAll ? [] : null
+  }
+
+  private target(): Writable {
+    if (this.stream === null) {
+      if (this.outPath !== undefined) {
+        // Open up front so bad paths fail loudly and synchronously.
+        const fd = openSync(this.outPath, 'w')
+        this.stream = createWriteStream(this.outPath, { fd })
+        this.ownsStream = true
+      } else {
+        this.stream = this.fallback
+      }
+    }
+    return this.stream
+  }
+
+  async write(chunk: string): Promise<void> {
+    if (this.chunks !== null) {
+      this.chunks.push(chunk)
+      return
+    }
+    await writeChunk(this.target(), chunk)
+  }
+
+  async commit(): Promise<void> {
+    if (this.chunks !== null) {
+      const pending = this.chunks.splice(0)
+      for (const chunk of pending) await writeChunk(this.target(), chunk)
+    }
+    if (this.outPath !== undefined && this.stream === null) this.target()
+    if (this.ownsStream && this.stream !== null) {
+      this.stream.end()
+      await once(this.stream, 'finish')
+    }
+  }
+
+  discard(): void {
+    if (this.chunks !== null) this.chunks.length = 0
+  }
+}
+
+async function writeChunk(stream: Writable, chunk: string): Promise<void> {
+  if (!stream.write(chunk)) await once(stream, 'drain')
+}
+
+function formatReport(report: Report, failed: boolean): string {
+  const lines = [
+    'csvclean report',
+    `  rows in        ${report.rowsIn}`,
+    `  rows out       ${report.rowsOut}`,
+    `  duplicates     ${report.duplicates}`,
+    `  empty rows     ${report.emptyRows}`,
+    `  invalid rows   ${report.invalid.length}`,
+  ]
+  if (report.invalid.length > 0) {
+    lines.push('', failed ? 'invalid rows (--strict, no output written):' : 'invalid rows (skipped):')
+    for (const item of report.invalid) {
+      lines.push(`  row ${item.row} (line ${item.line}): ${item.reasons.join('; ')}`)
+    }
+  }
+  return `${lines.join('\n')}\n`
+}
+
+async function clean(options: Options, io: RunIO, stdout: Writable, stderr: Writable): Promise<number> {
+  const input = options.input && options.input !== '-' ? createReadStream(options.input) : (io.stdin ?? process.stdin)
+  const source: AsyncIterable<string | Buffer> = typeof input === 'string' ? Readable.from([input]) : input
+  const parser = new CsvParser({ delimiter: options.delimiter })
+  const output = new Output(options.out, stdout, options.strict)
+  const report: Report = { rowsIn: 0, rowsOut: 0, duplicates: 0, emptyRows: 0, invalid: [] }
+
+  const renames = parseRenames(options.rename)
+  const keep = splitList(options.keepCols)
+  const drop = splitList(options.dropCols)
+  const keyNames = splitList(options.key)
+  if (keyNames.length > 0 && !options.dedupe) throw new UsageError('--key requires --dedupe')
+
+  let header: string[] | null = null
+  let headerOut: string[] = []
+  let indices: number[] | null = null
+  let checks: ResolvedCheck[] = []
+  let keyIndices: number[] | undefined
+  let seen: Set<string> | null = null
+  let dataRow = 0
+  let jsonFirst = true
+
+  const writeJsonRow = async (fields: readonly string[]): Promise<void> => {
+    const record: Record<string, string> = {}
+    headerOut.forEach((name, column) => {
+      record[name] = fields[column] ?? ''
+    })
+    await output.write(`${jsonFirst ? '[\n  ' : ',\n  '}${JSON.stringify(record)}`)
+    jsonFirst = false
+  }
+
+  const handle = async (row: CsvRow): Promise<void> => {
+    if (header === null) {
+      header = row.fields
+      const selection = applyHeaderOps(header, {
+        normalize: options.normalizeHeaders,
+        rename: renames,
+        keep,
+        drop,
+      })
+      headerOut = selection.header
+      indices = selection.indices
+      checks = resolveChecks(headerOut, parseValidationSpecs(options.validate))
+      if (keyNames.length > 0) keyIndices = columnIndices(headerOut, keyNames, '--key')
+      if (options.dedupe) seen = new Set()
+      if (!options.json) await output.write(formatRow(headerOut, options.delimiter))
+      return
+    }
+
+    dataRow++
+    report.rowsIn++
+    let fields = row.fields
+    if (options.trim) fields = trimFields(fields)
+    if (options.dropEmpty && isEmptyRow(fields)) {
+      report.emptyRows++
+      return
+    }
+    if (fields.length !== header.length) {
+      report.invalid.push({
+        row: dataRow,
+        line: row.line,
+        reasons: [`expected ${header.length} fields, got ${fields.length}`],
+      })
+      return
+    }
+    if (indices !== null) fields = projectFields(fields, indices)
+    const problems = validateFields(fields, checks)
+    if (problems.length > 0) {
+      report.invalid.push({ row: dataRow, line: row.line, reasons: problems })
+      return
+    }
+    if (seen !== null) {
+      const key = dedupeKey(fields, keyIndices)
+      if (seen.has(key)) {
+        report.duplicates++
+        return
+      }
+      seen.add(key)
+    }
+    report.rowsOut++
+    if (options.json) await writeJsonRow(fields)
+    else await output.write(formatRow(fields, options.delimiter))
+  }
+
+  for await (const chunk of source) {
+    for (const row of parser.write(typeof chunk === 'string' ? chunk : chunk.toString('utf8'))) {
+      await handle(row)
+    }
+  }
+  for (const row of parser.end()) await handle(row)
+
+  for (const warning of parser.warnings) stderr.write(`csvclean: warning: ${warning}\n`)
+
+  if (options.json) await output.write(header === null || jsonFirst ? '[]\n' : '\n]\n')
+
+  const failed = options.strict && report.invalid.length > 0
+  if (options.report || failed) stderr.write(formatReport(report, failed))
+  if (failed) {
+    output.discard()
+    return 2
+  }
+  await output.commit()
+  return 0
+}
+
+/** Run the CLI. Returns the process exit code instead of exiting. */
+export async function runCli(argv: readonly string[], io: RunIO = {}): Promise<number> {
+  const stdout = io.stdout ?? process.stdout
+  const stderr = io.stderr ?? process.stderr
+  let options: Options
+  try {
+    options = parseArgs(argv)
+  } catch (error) {
+    if (error instanceof UsageError) {
+      stderr.write(`csvclean: ${error.message}\nTry 'csvclean --help' for usage.\n`)
+      return 1
+    }
+    throw error
+  }
+  if (options.help) {
+    stdout.write(`${HELP}\n`)
+    return 0
+  }
+  if (options.version) {
+    stdout.write(`csvclean ${VERSION}\n`)
+    return 0
+  }
+  try {
+    return await clean(options, io, stdout, stderr)
+  } catch (error) {
+    if (error instanceof UsageError) {
+      stderr.write(`csvclean: ${error.message}\n`)
+      return 1
+    }
+    const message = error instanceof Error ? error.message : String(error)
+    stderr.write(`csvclean: ${message}\n`)
+    return 1
+  }
+}
+
+if (import.meta.main) {
+  // A closed pipe (csvclean ... | head) is a normal way to stop, not an error.
+  process.stdout.on('error', error => {
+    if ((error as { code?: string }).code === 'EPIPE') process.exit(0)
+    throw error
+  })
+  process.exitCode = await runCli(process.argv.slice(2))
+}

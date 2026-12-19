@@ -1,0 +1,38 @@
+{
+  "name": "csvclean",
+  "version": "0.1.0",
+  "description": "Zero-dependency CSV cleaning CLI: parse, tidy, dedupe, validate and reshape CSV files.",
+  "type": "module",
+  "bin": {
+    "csvclean": "src/cli.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "node --test",
+    "start": "node src/cli.ts",
+    "help": "node src/cli.ts --help"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "keywords": [
+    "csv",
+    "cli",
+    "data-cleaning",
+    "csv-parser",
+    "typescript",
+    "zero-dependency"
+  ],
+  "author": "Shivang Jindal",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shivang-jindal/csvclean.git"
+  },
+  "homepage": "https://github.com/shivang-jindal/csvclean#readme",
+  "bugs": {
+    "url": "https://github.com/shivang-jindal/csvclean/issues"
+  }
+}

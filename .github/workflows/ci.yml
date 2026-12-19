@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Show Node version
+        run: node --version
+      - name: Run tests
+        run: node --test
+      - name: Smoke test the CLI
+        run: node src/cli.ts --help

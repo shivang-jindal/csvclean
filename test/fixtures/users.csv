@@ -1,0 +1,5 @@
+Name,Email,Age,City
+Alice,alice@example.com,30,Berlin
+Bob,bob@example.com,25,Paris
+Alice,alice@example.com,30,Berlin
+Carol,not-an-email,abc,London
